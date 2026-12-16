@@ -30,7 +30,8 @@ typedef void (*gqz_log_callback)(enum gqz_log_level level, const char * message,
 struct gqz_params {
     const char * input_path;          // -m, GGUF or safetensors (auto-detected by content)
     const char * output_path;         // -o, always GGUF
-    const char * default_type;        // --type, e.g. "q4_k", "iq4_xs", "mxfp4" (case-insensitive).
+    const char * default_type;        // --type, e.g. "q4_k", "iq4_xs", "mxfp4" (case-insensitive), or
+                                      // "copy": every tensor keeps its type unless a rule matches it.
                                       // may be NULL: then only tensors matched by tensor_type_rules
                                       // are converted and everything else is copied unchanged
     const char * tensor_type_rules;   // --tensor-type-rules "pattern=type,pattern=type,..."
@@ -60,6 +61,13 @@ GQZ_API const char * gqz_get_device_description(int index);
 
 // Returns 0 on success, 2 when aborted via cancel_cb, 1 on failure.
 GQZ_API int gqz_quantize(const struct gqz_params * params);
+
+// Decode `n` elements of tensor type `type` (a GGUF type id) from `src` to
+// f32. `src` must start on a block boundary and `n` must be a whole number of
+// blocks for the block-quantized types. Plain integer types decode to their
+// raw values; any per-row `int_scale.*` factor is the caller's to apply.
+// Returns 0 on success, -1 if the type is unknown or has no decoder.
+GQZ_API int gqz_dequantize(int type, const void * src, float * dst, int64_t n);
 
 #ifdef __cplusplus
 }

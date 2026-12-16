@@ -16,8 +16,11 @@
 extern "C" {
 #endif
 
-// a GGUF tensor carries at most four dimensions
-#define QZ_MAX_DIMS 4
+// upper bound on tensor dimensions. Most GGUF tensors have at most four, but
+// some files carry more (e.g. a 5D conv3d patch-embedding weight); the
+// quantizer only needs the row length (ne[0]) and the row count (the product
+// of the rest), so extra dimensions are passed through unchanged.
+#define QZ_MAX_DIMS 8
 
 // --------------------------------------------------------------------------
 // tensor element types
@@ -61,7 +64,9 @@ typedef enum qz_type {
     QZ_TYPE_NVFP4   = 40,
     QZ_TYPE_Q1_0    = 41,
     QZ_TYPE_Q2_0    = 42,
-    QZ_TYPE_COUNT   = 43,
+    // OCP FP8 E4M3, one byte per element: a narrow float, not a block format
+    QZ_TYPE_F8_E4M3 = 43,
+    QZ_TYPE_COUNT   = 44,
 } qz_type;
 
 // --------------------------------------------------------------------------
@@ -109,6 +114,15 @@ void qz_fp32_to_fp16_row(const float * x, qz_fp16_t * y, int64_t n);
 void qz_bf16_to_fp32_row(const qz_bf16_t * x, float * y, int64_t n);
 void qz_fp32_to_bf16_row(const float * x, qz_bf16_t * y, int64_t n);
 
+// OCP FP8 E4M3 (rev 1.1): sign, 4 exponent bits (bias 7), 3 mantissa bits.
+// 0x7F / 0xFF are NaN; there is no infinity, so the encoder saturates at
+// +/-448.
+float   qz_f8_e4m3_to_fp32(uint8_t x);
+uint8_t qz_fp32_to_f8_e4m3(float x);
+
+void qz_f8_e4m3_to_fp32_row(const uint8_t * x, float * y, int64_t n);
+void qz_fp32_to_f8_e4m3_row(const float * x, uint8_t * y, int64_t n);
+
 // --------------------------------------------------------------------------
 // encode / decode
 // --------------------------------------------------------------------------
@@ -135,8 +149,8 @@ size_t qz_quantize_chunk(
         int64_t       n_per_row,
         const float * imatrix);
 
-// Decodes `k` consecutive elements to f32. Returns false for types that have
-// no decoder (the integer types, f64, and the q8_1/q8_K intermediates).
+// Decodes `k` consecutive elements to f32. Returns false only for type ids
+// this library does not handle.
 bool qz_dequantize(qz_type type, const void * src, float * dst, int64_t k);
 
 // Sanity-checks a run of encoded bytes: rejects blocks whose scales are NaN or

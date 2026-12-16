@@ -113,6 +113,17 @@ void qz_decode_q8_0(const void * src, float * dst, int64_t k) {
     }
 }
 
+void qz_decode_q8_1(const void * src, float * dst, int64_t k) {
+    const qz_blk_q8_1 * x = (const qz_blk_q8_1 *) src;
+
+    for (int64_t b = 0; b < k / QZ_QK8_1; ++b) {
+        const float d = qz_h2f(x[b].d);
+        for (int i = 0; i < QZ_QK8_1; ++i) {
+            dst[b * QZ_QK8_1 + i] = d * (float) x[b].qs[i];
+        }
+    }
+}
+
 void qz_decode_mxfp4(const void * src, float * dst, int64_t k) {
     const qz_blk_mxfp4 * x = (const qz_blk_mxfp4 *) src;
 
@@ -149,12 +160,8 @@ void qz_decode_nvfp4(const void * src, float * dst, int64_t k) {
 // ternary
 // --------------------------------------------------------------------------
 
-// A packed TQ1_0 byte holds its trits scaled up by 256/3^5; peeling digit n is
-// a multiply by 3^n in 8-bit arithmetic followed by a multiply-and-shift.
-static inline int qz_unpack_trit(uint8_t byte, int pow3) {
-    const uint8_t v = (uint8_t) (byte * pow3);
-    return (int) (((uint16_t) v * 3) >> 8) - 1;
-}
+// qz_unpack_trit, which peels one trit out of a packed byte, is in qz_impl.h:
+// a decoder that vectorises this format needs it too.
 
 void qz_decode_tq1_0(const void * src, float * dst, int64_t k) {
     const qz_blk_tq1_0 * x = (const qz_blk_tq1_0 *) src;

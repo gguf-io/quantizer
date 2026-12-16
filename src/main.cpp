@@ -27,9 +27,10 @@ static void print_usage(const char * argv0) {
     printf("  -t, --threads <n>            number of threads to use (default: hardware concurrency)\n");
     printf("  -h, --help                   show this help\n\n");
     printf("supported types:\n");
-    printf("  f32, f16, bf16\n");
-    printf("  q4_0, q4_1, q5_0, q5_1, q8_0, q1_0\n");
-    printf("  q2_k, q3_k, q4_k, q5_k, q6_k\n");
+    printf("  f32, f16, bf16, f8_e4m3, f64, i8, i16, i32, i64\n");
+    printf("  copy   every tensor keeps its type (a safetensors checkpoint as a GGUF, nothing re-encoded)\n");
+    printf("  q1_0, q2_0, q4_0, q4_1, q5_0, q5_1, q8_0, q8_1\n");
+    printf("  q2_k, q3_k, q4_k, q5_k, q6_k, q8_k\n");
     printf("  iq1_s, iq1_m, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs\n");
     printf("  tq1_0, tq2_0, mxfp4, nvfp4\n\n");
     printf("examples:\n");

@@ -32,6 +32,14 @@ extern const uint64_t qz_grid_iq1[QZ_GRID_IQ1_SIZE];
 extern const int8_t qz_iq4_values [16];
 extern const int8_t qz_e2m1_values[16];  // doubled E2M1 values
 
+// Every UE4M3 code decoded. qz_ue4m3_to_fp32 in qz_fp.h is the definition;
+// this is that function tabulated, for the benefit of a decoder that has to
+// evaluate it in an inner loop rather than once per block. NVFP4 carries one
+// of these scales per 16 weights, so a dot product against an NVFP4 operand
+// hits it that often, and doing the bit arithmetic there costs more than the
+// vector work it feeds.
+extern const float qz_ue4m3_values[256];
+
 // The sign mask stored alongside a lattice index only carries seven bits; the
 // eighth is implied by the rule that the mask has an even number of set bits.
 static inline uint8_t qz_sign_mask_from_bits(uint8_t low7) {

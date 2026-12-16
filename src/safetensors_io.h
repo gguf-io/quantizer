@@ -9,9 +9,16 @@
 //   - dtypes with a tensor-type equivalent (F32/F16/BF16/I8/I16/I32) map directly
 //   - dtypes without one are tagged for load-time conversion, following
 //     stable-diffusion.cpp: F64 -> f32, I64 -> i32, F8_E4M3/F8_E5M2 -> f16
-//   - U8 tensors are skipped (reported via `warnings`)
+//   - U8 tensors are not weights and are left out (reported via `warnings`),
+//     except for the ones that say how other tensors are to be read:
+//   - a ComfyUI quantized checkpoint has a `<module>.comfy_quant` U8 tensor (a
+//     JSON config) per quantized layer. For "int8_tensorwise" the I8
+//     `<module>.weight` decodes as int * `<module>.weight_scale`[row]: the
+//     scales become the weight's int_scale.<name> entry and the scale tensor
+//     is dropped; with "convrot" the weight is also marked convrot.<name>
+//     (see gguf_io.h). From there on it is an integer weight like any other.
 // safetensors has no KV metadata section, so the resulting gguf_file has
-// n_kv = 0 and the default alignment.
+// only those entries and the default alignment.
 //
 // Multi-part models are merged automatically: when the path matches the
 // "<prefix>-00001-of-00003.safetensors" naming pattern (any part may be

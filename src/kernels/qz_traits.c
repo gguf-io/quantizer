@@ -20,6 +20,7 @@ static const struct qz_traits g_traits[QZ_TYPE_COUNT] = {
     [QZ_TYPE_F32]     = { "f32",     1,            sizeof(float),               false },
     [QZ_TYPE_F16]     = { "f16",     1,            sizeof(qz_fp16_t),           false },
     [QZ_TYPE_BF16]    = { "bf16",    1,            sizeof(qz_bf16_t),           false },
+    [QZ_TYPE_F8_E4M3] = { "f8_e4m3", 1,            sizeof(uint8_t),             false },
     [QZ_TYPE_F64]     = { "f64",     1,            sizeof(double),              false },
     [QZ_TYPE_I8]      = { "i8",      1,            sizeof(int8_t),              false },
     [QZ_TYPE_I16]     = { "i16",     1,            sizeof(int16_t),             false },
@@ -98,6 +99,7 @@ bool qz_is_quantize_target(qz_type type) {
         case QZ_TYPE_F32:
         case QZ_TYPE_F16:
         case QZ_TYPE_BF16:
+        case QZ_TYPE_F8_E4M3:
         case QZ_TYPE_Q1_0:
         case QZ_TYPE_Q2_0:
         case QZ_TYPE_Q4_0:
@@ -123,6 +125,13 @@ bool qz_is_quantize_target(qz_type type) {
         case QZ_TYPE_IQ1_M:
         case QZ_TYPE_IQ4_NL:
         case QZ_TYPE_IQ4_XS:
+        case QZ_TYPE_Q8_1:
+        case QZ_TYPE_Q8_K:
+        case QZ_TYPE_I8:
+        case QZ_TYPE_I16:
+        case QZ_TYPE_I32:
+        case QZ_TYPE_I64:
+        case QZ_TYPE_F64:
             return true;
         default:
             return false;
@@ -165,6 +174,151 @@ void qz_fp32_to_bf16_row(const float * x, qz_bf16_t * y, int64_t n) {
     }
 }
 
+// OCP FP8 E4M3. Decoding is exact - every code is a small dyadic rational -
+// and encoding rounds to nearest even and saturates, there being no infinity
+// to round up to.
+float qz_f8_e4m3_to_fp32(uint8_t x) {
+    const uint8_t ax = x & 0x7F;
+    if (ax == 0x7F) {
+        return NAN; // 0x7F and 0xFF both; the sign of a NaN is not preserved
+    }
+
+    const int exp = (ax >> 3) & 0xF;
+    const int man = ax & 0x7;
+
+    // subnormal: M * 2^-9; normal: (1 + M/8) * 2^(E - 7)
+    const float mag = exp == 0 ? (float) man * (1.0f / 512.0f)
+                               : ldexpf(1.0f + (float) man * 0.125f, exp - 7);
+    return (x & 0x80) ? -mag : mag;
+}
+
+static int qz_f8_round_even(float x) {
+    const int   v = (int) floorf(x);
+    const float f = x - (float) v;
+    return f > 0.5f || (f == 0.5f && (v & 1)) ? v + 1 : v;
+}
+
+uint8_t qz_fp32_to_f8_e4m3(float x) {
+    const uint8_t sign = signbit(x) ? 0x80 : 0;
+    x = fabsf(x);
+
+    if (isnan(x)) {
+        return 0x7F;
+    }
+    if (x == 0.0f) {
+        return sign;
+    }
+    if (isinf(x) || x >= 448.0f) {
+        return sign | 0x7E;
+    }
+    if (x < 0.015625f) {
+        return sign | (uint8_t) qz_f8_round_even(x * 512.0f);
+    }
+
+    int exp;
+    const float mantissa = frexpf(x, &exp) * 2.0f;
+    int e = exp + 6;
+    int m = qz_f8_round_even((mantissa - 1.0f) * 8.0f);
+    if (m == 8) {
+        m = 0;
+        e++;
+    }
+    if (e > 15 || (e == 15 && m > 6)) {
+        return sign | 0x7E;
+    }
+    return sign | (uint8_t) (e << 3) | (uint8_t) m;
+}
+
+void qz_f8_e4m3_to_fp32_row(const uint8_t * x, float * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = qz_f8_e4m3_to_fp32(x[i]);
+    }
+}
+
+void qz_fp32_to_f8_e4m3_row(const float * x, uint8_t * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = qz_fp32_to_f8_e4m3(x[i]);
+    }
+}
+
+// float <-> raw integer / f64 rows, used when a plain integer tensor type is
+// the source or the target: round to nearest and clamp to the type's range
+static void qz_fp32_to_i8_row(const float * x, int8_t * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = (int8_t) qz_clampi(qz_lround(x[i]), INT8_MIN, INT8_MAX);
+    }
+}
+
+static void qz_fp32_to_i16_row(const float * x, int16_t * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = (int16_t) qz_clampi(qz_lround(x[i]), INT16_MIN, INT16_MAX);
+    }
+}
+
+static void qz_fp32_to_i32_row(const float * x, int32_t * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        const float v = x[i];
+        // 2147483647.0f rounds up to 2^31, so >= catches everything that
+        // would overflow the cast
+        if (v >= 2147483647.0f) {
+            y[i] = INT32_MAX;
+        } else if (v <= -2147483648.0f) {
+            y[i] = INT32_MIN;
+        } else {
+            y[i] = (int32_t) lrintf(v);
+        }
+    }
+}
+
+static void qz_fp32_to_i64_row(const float * x, int64_t * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        const float v = x[i];
+        if (v >= 9223372036854775807.0f) {
+            y[i] = INT64_MAX;
+        } else if (v <= -9223372036854775808.0f) {
+            y[i] = INT64_MIN;
+        } else {
+            y[i] = llrintf(v);
+        }
+    }
+}
+
+static void qz_fp32_to_fp64_row(const float * x, double * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = (double) x[i];
+    }
+}
+
+static void qz_i8_to_fp32_row(const int8_t * x, float * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = (float) x[i];
+    }
+}
+
+static void qz_i16_to_fp32_row(const int16_t * x, float * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = (float) x[i];
+    }
+}
+
+static void qz_i32_to_fp32_row(const int32_t * x, float * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = (float) x[i];
+    }
+}
+
+static void qz_i64_to_fp32_row(const int64_t * x, float * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = (float) x[i];
+    }
+}
+
+static void qz_fp64_to_fp32_row(const double * x, float * y, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = (float) x[i];
+    }
+}
+
 // --------------------------------------------------------------------------
 // encode
 // --------------------------------------------------------------------------
@@ -180,6 +334,8 @@ static qz_encode_fn qz_encoder_for(qz_type type) {
         case QZ_TYPE_Q5_0:    return qz_encode_q5_0;
         case QZ_TYPE_Q5_1:    return qz_encode_q5_1;
         case QZ_TYPE_Q8_0:    return qz_encode_q8_0;
+        case QZ_TYPE_Q8_1:    return qz_encode_q8_1;
+        case QZ_TYPE_Q8_K:    return qz_encode_q8_k;
         case QZ_TYPE_MXFP4:   return qz_encode_mxfp4;
         case QZ_TYPE_NVFP4:   return qz_encode_nvfp4;
         case QZ_TYPE_TQ1_0:   return qz_encode_tq1_0;
@@ -224,6 +380,24 @@ size_t qz_quantize_chunk(qz_type type, const float * src, void * dst, int64_t st
         case QZ_TYPE_BF16:
             qz_fp32_to_bf16_row(src + start, (qz_bf16_t *) dst + start, n);
             return (size_t) n * sizeof(qz_bf16_t);
+        case QZ_TYPE_F8_E4M3:
+            qz_fp32_to_f8_e4m3_row(src + start, (uint8_t *) dst + start, n);
+            return (size_t) n * sizeof(uint8_t);
+        case QZ_TYPE_F64:
+            qz_fp32_to_fp64_row(src + start, (double *) dst + start, n);
+            return (size_t) n * sizeof(double);
+        case QZ_TYPE_I8:
+            qz_fp32_to_i8_row(src + start, (int8_t *) dst + start, n);
+            return (size_t) n * sizeof(int8_t);
+        case QZ_TYPE_I16:
+            qz_fp32_to_i16_row(src + start, (int16_t *) dst + start, n);
+            return (size_t) n * sizeof(int16_t);
+        case QZ_TYPE_I32:
+            qz_fp32_to_i32_row(src + start, (int32_t *) dst + start, n);
+            return (size_t) n * sizeof(int32_t);
+        case QZ_TYPE_I64:
+            qz_fp32_to_i64_row(src + start, (int64_t *) dst + start, n);
+            return (size_t) n * sizeof(int64_t);
         default:
             break;
     }
@@ -250,6 +424,12 @@ bool qz_dequantize(qz_type type, const void * src, float * dst, int64_t k) {
         case QZ_TYPE_F32:     memcpy(dst, src, (size_t) k * sizeof(float));              break;
         case QZ_TYPE_F16:     qz_fp16_to_fp32_row((const qz_fp16_t *) src, dst, k);      break;
         case QZ_TYPE_BF16:    qz_bf16_to_fp32_row((const qz_bf16_t *) src, dst, k);      break;
+        case QZ_TYPE_F8_E4M3: qz_f8_e4m3_to_fp32_row((const uint8_t *) src, dst, k);     break;
+        case QZ_TYPE_F64:     qz_fp64_to_fp32_row((const double *) src, dst, k);         break;
+        case QZ_TYPE_I8:      qz_i8_to_fp32_row((const int8_t *) src, dst, k);           break;
+        case QZ_TYPE_I16:     qz_i16_to_fp32_row((const int16_t *) src, dst, k);         break;
+        case QZ_TYPE_I32:     qz_i32_to_fp32_row((const int32_t *) src, dst, k);         break;
+        case QZ_TYPE_I64:     qz_i64_to_fp32_row((const int64_t *) src, dst, k);         break;
         case QZ_TYPE_Q1_0:    qz_decode_q1_0(src, dst, k);                               break;
         case QZ_TYPE_Q2_0:    qz_decode_q2_0(src, dst, k);                               break;
         case QZ_TYPE_Q4_0:    qz_decode_q4_0(src, dst, k);                               break;
@@ -257,6 +437,7 @@ bool qz_dequantize(qz_type type, const void * src, float * dst, int64_t k) {
         case QZ_TYPE_Q5_0:    qz_decode_q5_0(src, dst, k);                               break;
         case QZ_TYPE_Q5_1:    qz_decode_q5_1(src, dst, k);                               break;
         case QZ_TYPE_Q8_0:    qz_decode_q8_0(src, dst, k);                               break;
+        case QZ_TYPE_Q8_1:    qz_decode_q8_1(src, dst, k);                               break;
         case QZ_TYPE_MXFP4:   qz_decode_mxfp4(src, dst, k);                              break;
         case QZ_TYPE_NVFP4:   qz_decode_nvfp4(src, dst, k);                              break;
         case QZ_TYPE_TQ1_0:   qz_decode_tq1_0(src, dst, k);                              break;
@@ -277,7 +458,7 @@ bool qz_dequantize(qz_type type, const void * src, float * dst, int64_t k) {
         case QZ_TYPE_IQ4_NL:  qz_decode_iq4_nl(src, dst, k);                             break;
         case QZ_TYPE_IQ4_XS:  qz_decode_iq4_xs(src, dst, k);                             break;
         default:
-            return false;  // integer types, f64 and the q8_1 intermediate
+            return false;  // type ids this library does not handle
     }
     return true;
 }
@@ -322,6 +503,38 @@ bool qz_validate_row_data(qz_type type, const void * data, size_t nbytes) {
             }
             return true;
         }
+        case QZ_TYPE_BF16: {
+            const qz_bf16_t * h = (const qz_bf16_t *) data;
+            for (size_t i = 0; i < nbytes / sizeof(qz_bf16_t); ++i) {
+                if ((h[i].bits & 0x7f80u) == 0x7f80u) {  // inf or nan
+                    return false;
+                }
+            }
+            return true;
+        }
+        case QZ_TYPE_F8_E4M3: {
+            const uint8_t * q = (const uint8_t *) data;
+            for (size_t i = 0; i < nbytes; ++i) {
+                if ((q[i] & 0x7F) == 0x7F) {  // nan
+                    return false;
+                }
+            }
+            return true;
+        }
+        case QZ_TYPE_F64: {
+            const double * f = (const double *) data;
+            for (size_t i = 0; i < nbytes / sizeof(double); ++i) {
+                if (!isfinite(f[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case QZ_TYPE_I8:
+        case QZ_TYPE_I16:
+        case QZ_TYPE_I32:
+        case QZ_TYPE_I64:
+            return true;  // every bit pattern is a valid integer
         default:
             break;
     }
@@ -381,6 +594,14 @@ bool qz_validate_row_data(qz_type type, const void * data, size_t nbytes) {
                     return false;
                 }
                 break;
+            case QZ_TYPE_Q8_K: {
+                float df;
+                memcpy(&df, blk + offsetof(qz_blk_q8_k, d), sizeof(df));
+                if (!isfinite(df)) {
+                    return false;
+                }
+                break;
+            }
             case QZ_TYPE_IQ1_M: {
                 // the delta is spread over the top nibbles of the scale words
                 const qz_blk_iq1_m * b = (const qz_blk_iq1_m *) blk;

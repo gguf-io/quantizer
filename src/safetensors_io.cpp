@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <set>
 
 #if !defined(_WIN32)
@@ -365,11 +366,25 @@ bool safetensors_sniff(const char * path) {
 
 namespace {
 
+// a U8 tensor that is not a weight but says something about the file
+struct byte_tensor {
+    std::string name;
+    uint32_t    file_idx = 0;
+    uint64_t    offset   = 0; // absolute, within its part
+    uint64_t    size     = 0;
+};
+
+bool ends_with(const std::string & s, const char * suffix) {
+    const size_t n = strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
 // parse one safetensors file, appending its tensors to `out` with absolute
 // file offsets and file_idx set; `seen_names` is shared across parts so
-// duplicate tensor names are rejected globally
+// duplicate tensor names are rejected globally. `<module>.comfy_quant`
+// configs are collected in `configs`.
 bool parse_one_part(const char * path, uint32_t file_idx, gguf_file & out, std::set<std::string> & seen_names,
-                    std::vector<std::string> & warnings, std::string & error) {
+                    std::vector<byte_tensor> & configs, std::vector<std::string> & warnings, std::string & error) {
     FILE * f = fopen(path, "rb");
     if (f == nullptr) {
         error = "failed to open file";
@@ -455,6 +470,27 @@ bool parse_one_part(const char * path, uint32_t file_idx, gguf_file & out, std::
                 break;
             }
 
+            if (dtype == "U8" && ends_with(name, ".comfy_quant")) {
+                // a ComfyUI quantization config, applied once every part is read
+                if (end_off < begin || end_off > data_size || end_off - begin > 65536) {
+                    r.fail("tensor '" + name + "' has data_offsets outside the file");
+                    break;
+                }
+                byte_tensor cfg;
+                cfg.name     = name;
+                cfg.file_idx = file_idx;
+                cfg.offset   = data_start + begin;
+                cfg.size     = end_off - begin;
+                configs.push_back(std::move(cfg));
+                continue;
+            }
+            if (dtype == "U8" && ends_with(name, "tokenizer_json")) {
+                // an embedded tokenizer.json: metadata, not a weight. The editor
+                // writes it into the output as tokenizer.<name>.* keys.
+                warnings.push_back("'" + name + "' is an embedded tokenizer.json, not a weight: it is left out of the "
+                                   "tensors (ggk editor writes it into the metadata as tokenizer.<name>.*)");
+                continue;
+            }
             if (dtype == "U8" || dtype == "BOOL") {
                 // opaque byte tensors (matches stable-diffusion.cpp, which skips U8)
                 warnings.push_back("skipping tensor '" + name + "' with unsupported dtype " + dtype);
@@ -467,19 +503,20 @@ bool parse_one_part(const char * path, uint32_t file_idx, gguf_file & out, std::
                 break;
             }
 
-            // a 5D shape is collapsed by merging the two outermost dims,
-            // like other GGUF producers do (a tensor carries at most 4 dims)
-            if (shape.size() == 5) {
+            // a shape with more than 4 dims is collapsed by merging the
+            // outermost dims, like other GGUF producers do (GGUF consumers
+            // generally expect at most 4 dims per tensor)
+            bool shape_ok = true;
+            while (shape.size() > 4) {
                 if (shape[0] != 0 && shape[1] > UINT64_MAX / shape[0]) {
-                    r.fail("tensor '" + name + "' has an implausibly large shape");
+                    shape_ok = false;
                     break;
                 }
                 shape[1] *= shape[0];
                 shape.erase(shape.begin());
             }
-            if (shape.size() > QZ_MAX_DIMS) {
-                r.fail("tensor '" + name + "' has unsupported number of dimensions (" +
-                       std::to_string(shape.size()) + ")");
+            if (!shape_ok) {
+                r.fail("tensor '" + name + "' has an implausibly large shape");
                 break;
             }
 
@@ -594,24 +631,182 @@ bool enumerate_parts(const std::string & path, std::vector<std::string> & parts)
     return true;
 }
 
+bool read_range(const std::string & path, uint64_t offset, void * dst, size_t n) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    const bool ok = seek64(f, (int64_t) offset) && read_exact(f, dst, n);
+    fclose(f);
+    return ok;
+}
+
+// {"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}
+bool parse_comfy_quant(const std::vector<char> & json, std::string & format, bool & convrot, uint64_t & group) {
+    std::string error;
+    json_reader r(json.data(), json.data() + json.size(), error);
+    format.clear();
+    convrot = false;
+    group   = 0;
+    if (!r.consume('{')) {
+        return false;
+    }
+    if (!r.consume_if('}')) {
+        do {
+            std::string key;
+            if (!r.parse_string(key) || !r.consume(':')) {
+                return false;
+            }
+            if (key == "format") {
+                if (!r.parse_string(format)) {
+                    return false;
+                }
+            } else if (key == "convrot") {
+                r.skip_ws();
+                convrot = r.p < r.end && *r.p == 't';
+                if (!r.skip_value()) {
+                    return false;
+                }
+            } else if (key == "convrot_groupsize") {
+                if (!r.parse_u64(group)) {
+                    return false;
+                }
+            } else if (!r.skip_value()) {
+                return false;
+            }
+        } while (r.consume_if(','));
+    }
+    return r.ok;
+}
+
+// Turn ComfyUI's quantized layers into integer weights as GGUF knows them:
+// `<module>.weight` (I8) keeps its data, `<module>.weight_scale` becomes its
+// int_scale.* entry and leaves the tensor list, and a ConvRot weight gets its
+// convrot.* entry.
+bool apply_comfy_quant(gguf_file & out, const std::vector<byte_tensor> & configs,
+                       std::vector<std::string> & warnings, std::string & error) {
+    if (configs.empty()) {
+        return true;
+    }
+    std::map<std::string, size_t> by_name;
+    for (size_t i = 0; i < out.tensors.size(); ++i) {
+        by_name[out.tensors[i].name] = i;
+    }
+    std::vector<bool> drop(out.tensors.size(), false);
+    size_t            n_int8 = 0, n_rot = 0;
+    uint64_t          rot_group = 0;
+
+    for (const byte_tensor & cfg : configs) {
+        const std::string module = cfg.name.substr(0, cfg.name.size() - strlen(".comfy_quant"));
+        std::vector<char> json((size_t) cfg.size);
+        if (!read_range(out.data_paths[cfg.file_idx], cfg.offset, json.data(), json.size())) {
+            error = "failed to read '" + cfg.name + "'";
+            return false;
+        }
+        while (!json.empty() && (json.back() == '\0' || json.back() == ' ' || json.back() == '\n')) {
+            json.pop_back();
+        }
+        std::string format;
+        bool        convrot = false;
+        uint64_t    group   = 0;
+        if (!parse_comfy_quant(json, format, convrot, group)) {
+            error = "'" + cfg.name + "' is not a ComfyUI quantization config";
+            return false;
+        }
+        if (format != "int8_tensorwise") {
+            // the layer's data is codes in some other layout: converting it
+            // as if it were plain numbers would write a broken model
+            error = "layer '" + module + "' is quantized as '" + format +
+                    "', which the quantizer cannot decode (int8_tensorwise, with or without convrot, is supported)";
+            return false;
+        }
+
+        const auto wi = by_name.find(module + ".weight");
+        const auto si = by_name.find(module + ".weight_scale");
+        if (wi == by_name.end() || out.tensors[wi->second].type != QZ_TYPE_I8) {
+            error = "layer '" + module + "' is marked int8_tensorwise but has no I8 weight";
+            return false;
+        }
+        gguf_tensor_info & w = out.tensors[wi->second];
+        if (si == by_name.end()) {
+            error = "INT8 weight '" + w.name + "' has no weight_scale";
+            return false;
+        }
+        const gguf_tensor_info & st = out.tensors[si->second];
+        const int64_t            ns = st.n_elements();
+        const int64_t            n_out = w.ne[w.n_dims - 1]; // output rows / channels
+        if (st.type != QZ_TYPE_F32 || st.storage != storage_kind::native ||
+            (ns != 1 && ns != w.nrows() && ns != n_out)) {
+            error = "INT8 weight '" + w.name + "' has " + std::to_string(ns) + " weight_scale values for " +
+                    std::to_string(w.nrows()) + " rows";
+            return false;
+        }
+        std::vector<float> scales((size_t) ns);
+        if (!read_range(out.data_paths[st.file_idx], st.offset, scales.data(), scales.size() * sizeof(float))) {
+            error = "failed to read '" + st.name + "'";
+            return false;
+        }
+        if (ns != 1 && ns != w.nrows()) {
+            // one scale per output channel of a convolution: every row of the channel shares it
+            const int64_t      rows_per = w.nrows() / ns;
+            std::vector<float> rows((size_t) w.nrows());
+            for (int64_t r = 0; r < w.nrows(); ++r) {
+                rows[(size_t) r] = scales[(size_t) (r / rows_per)];
+            }
+            scales.swap(rows);
+        }
+        gguf_kv_set_f32_array(out, int_scale_key(w.name), scales.data(), scales.size());
+        drop[si->second] = true;
+        n_int8++;
+
+        if (convrot) {
+            if (w.n_dims != 2 || !convrot_group_ok((int64_t) group, w.ne[0])) {
+                error = "INT8 weight '" + w.name + "' has an unusable convrot group size " + std::to_string(group);
+                return false;
+            }
+            gguf_kv_set_u32(out, convrot_key(w.name), (uint32_t) group);
+            n_rot++;
+            rot_group = group;
+        }
+    }
+
+    std::vector<gguf_tensor_info> kept;
+    kept.reserve(out.tensors.size());
+    for (size_t i = 0; i < out.tensors.size(); ++i) {
+        if (!drop[i]) {
+            kept.push_back(std::move(out.tensors[i]));
+        }
+    }
+    out.tensors.swap(kept);
+
+    std::string note = "ComfyUI INT8 checkpoint: " + std::to_string(n_int8) +
+                       " int8_tensorwise weight(s) read as int * weight_scale[row]";
+    if (n_rot > 0) {
+        note += ", " + std::to_string(n_rot) + " of them ConvRot (groups of " + std::to_string(rot_group) +
+                "): rotated back when converted to another type";
+    }
+    warnings.push_back(note);
+    return true;
+}
+
 } // namespace
 
 bool safetensors_read_meta(const char * path, gguf_file & out, std::vector<std::string> & warnings,
                            std::string & error) {
     out.version     = 3;
-    out.n_kv        = 0; // safetensors carries no GGUF KV metadata
+    out.kvs.clear(); // safetensors carries no GGUF KV metadata
     out.alignment   = GGUF_DEFAULT_ALIGNMENT;
     out.data_offset = 0; // safetensors tensor offsets are absolute per part
-    out.kv_bytes.clear();
     out.tensors.clear();
 
     if (!enumerate_parts(path, out.data_paths)) {
         out.data_paths = { path }; // plain single-file input
     }
 
-    std::set<std::string> seen_names;
+    std::set<std::string>    seen_names;
+    std::vector<byte_tensor> configs;
     for (uint32_t i = 0; i < (uint32_t) out.data_paths.size(); ++i) {
-        if (!parse_one_part(out.data_paths[i].c_str(), i, out, seen_names, warnings, error)) {
+        if (!parse_one_part(out.data_paths[i].c_str(), i, out, seen_names, configs, warnings, error)) {
             if (out.data_paths.size() > 1) {
                 error = "part '" + out.data_paths[i] + "': " + error;
             }
@@ -623,7 +818,7 @@ bool safetensors_read_meta(const char * path, gguf_file & out, std::vector<std::
         error = "no tensors found";
         return false;
     }
-    return true;
+    return apply_comfy_quant(out, configs, warnings, error);
 }
 
 // ----------------------------------------------------------------------

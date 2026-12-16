@@ -287,6 +287,49 @@ QZ_ENCODER(qz_encode_q8_0) {
     return (size_t) nrows * nblk * sizeof(qz_blk_q8_0);
 }
 
+// q8_0 plus the block sum d * sum(qs), kept alongside the quants so a dot
+// product against an offset format can fold the offset into one multiply.
+QZ_ENCODER(qz_encode_q8_1) {
+    (void) imatrix;
+    const int64_t nblk = n_per_row / QZ_QK8_1;
+    qz_blk_q8_1 * y = (qz_blk_q8_1 *) dst;
+
+    for (int64_t row = 0; row < nrows; ++row) {
+        for (int64_t b = 0; b < nblk; ++b, ++y) {
+            const float * x = src + row * n_per_row + b * QZ_QK8_1;
+
+            float amax = 0.0f;
+            for (int i = 0; i < QZ_QK8_1; ++i) {
+                amax = QZ_MAX(amax, fabsf(x[i]));
+            }
+            const float d  = amax / 127.0f;
+            const float id = d != 0.0f ? 1.0f / d : 0.0f;
+
+            y->d = qz_f2h(d);
+            int sum = 0;
+            for (int i = 0; i < QZ_QK8_1; ++i) {
+                y->qs[i] = (int8_t) qz_lround(x[i] * id);
+                sum += y->qs[i];
+            }
+            y->s = qz_f2h(d * (float) sum);
+        }
+    }
+    return (size_t) nrows * nblk * sizeof(qz_blk_q8_1);
+}
+
+QZ_ENCODER(qz_encode_q8_k) {
+    (void) imatrix;
+    const int64_t nblk = n_per_row / QZ_K;
+    qz_blk_q8_k * y = (qz_blk_q8_k *) dst;
+
+    for (int64_t row = 0; row < nrows; ++row) {
+        for (int64_t b = 0; b < nblk; ++b, ++y) {
+            qz_encode_q8_k_block(src + row * n_per_row + b * QZ_K, y);
+        }
+    }
+    return (size_t) nrows * nblk * sizeof(qz_blk_q8_k);
+}
+
 // Q8_K is an intermediate rather than a storage format: exact 8-bit copy of a
 // super-block plus the group sums its consumers need.
 void qz_encode_q8_k_block(const float * x, qz_blk_q8_k * blk) {
