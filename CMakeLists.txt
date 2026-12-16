@@ -1,110 +1,60 @@
-# 3.15+ is required so that CMP0091 defaults to NEW, which makes the
-# MSVC_RUNTIME_LIBRARY / CMAKE_MSVC_RUNTIME_LIBRARY settings below actually
-# take effect (on 3.14 they are silently ignored and MSVC falls back to the
-# dynamic CRT baked into CMAKE_<LANG>_FLAGS_<CONFIG>).
-cmake_minimum_required(VERSION 3.15)
-project(gguf-quantizer C CXX)
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_C_STANDARD 11)
-
-# --------------------------------------------------------------------------
-# Options
+# Standalone GGUF quantizer, built as part of the unified ggk engine as a
+# shared library (the editor panel loads it via ctypes).
 #
-# The quantizer is fully self-contained: the quantization kernels in
-# src/kernels/ and the GGUF I/O in src/gguf_io.cpp are this project's own code
-# and pull in no third-party library. The CPU path is always built;
-# accelerators are opt-in:
-#   -DQUANTIZER_CUDA=ON    NVIDIA GPUs (requires the CUDA toolkit)
-#   -DQUANTIZER_HIP=ON     AMD GPUs / ROCm (requires the HIP toolchain)
-#   -DQUANTIZER_METAL=ON   Apple GPUs (macOS only)
-# --------------------------------------------------------------------------
-option(QUANTIZER_CUDA  "build with CUDA support (NVIDIA GPUs)" OFF)
-option(QUANTIZER_HIP   "build with HIP/ROCm support (AMD GPUs)" OFF)
-option(QUANTIZER_METAL "build with Metal support (Apple GPUs)" OFF)
-option(QUANTIZER_TOOLS  "build the kernel self-test and benchmark tools" OFF)
+# The quant kernels are the quantizer's own (src/kernels/qz_*), written against
+# the GGUF on-disk formats rather than shared with the runtimes: encoding is a
+# different job from inference, and keeping the two apart means this library
+# pulls in nothing from the engine tree. The formats cannot drift apart even
+# so, because gk compiles those same qz_* sources in for its decode side - so
+# anything produced here loads in the server and the diffusion runtime,
+# including the fork's own types (q1_0, q2_0, mxfp4, nvfp4).
+
+option(QUANTIZER_CUDA  "quantizer: CUDA support (NVIDIA GPUs)" OFF)
+option(QUANTIZER_HIP   "quantizer: HIP/ROCm support (AMD GPUs)" OFF)
+option(QUANTIZER_METAL "quantizer: Metal support (Apple GPUs)" OFF)
 
 if(QUANTIZER_CUDA AND QUANTIZER_HIP)
     message(FATAL_ERROR "QUANTIZER_CUDA and QUANTIZER_HIP are mutually exclusive")
 endif()
 
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
-endif()
-
-if(NOT DEFINED CMAKE_RUNTIME_OUTPUT_DIRECTORY)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-endif()
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
-
-if(NOT DEFINED BUILD_SHARED_LIBS)
-    set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
-endif()
-
-# --------------------------------------------------------------------------
-# Make the build self-contained so the contents of bin/ can be copied to a
-# machine that never had a compiler/redistributable installed:
-#  - MSVC: statically link the CRT (no MSVCP140.dll/VCRUNTIME140*.dll/
-#    api-ms-win-crt-*.dll dependency).
-#  - ELF/Mach-O: point RPATH at the executable's own directory ($ORIGIN /
-#    @loader_path) instead of the absolute build-tree path, and bake that
-#    into the binaries even without running `cmake --install`.
-# --------------------------------------------------------------------------
+# Statically link the MSVC CRT so the wheel works on machines without the
+# VC++ redistributable (same as the standalone quantizer build).
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "" FORCE)
 endif()
 
-set(CMAKE_SKIP_BUILD_RPATH FALSE)
-set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
-set(CMAKE_INSTALL_RPATH_USE_LINK_PATH FALSE)
-if(APPLE)
-    set(CMAKE_INSTALL_RPATH "@loader_path")
-elseif(UNIX)
-    set(CMAKE_INSTALL_RPATH "$ORIGIN")
-endif()
-
-# --------------------------------------------------------------------------
-# gguf_quantizer: shared library with the reusable quantization logic
-# --------------------------------------------------------------------------
-# the kernels are also compiled directly into the test tools, which reach past
-# the library's public gqz_* surface
-set(QUANTIZER_KERNEL_SOURCES
-    src/kernels/qz_pack.c
-    src/kernels/qz_super.c
-    src/kernels/qz_lattice.c
-    src/kernels/qz_decode.c
-    src/kernels/qz_codebook.c
-    src/kernels/qz_traits.c
-    src/kernels/qz_init.cpp
-)
+set(QZ_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
 set(QUANTIZER_SOURCES
-    src/quantize.cpp
-    src/quantize.h
-    src/gguf_io.cpp
-    src/gguf_io.h
-    src/safetensors_io.cpp
-    src/safetensors_io.h
-    src/device.cpp
-    src/device.h
-    ${QUANTIZER_KERNEL_SOURCES}
+    ${QZ_DIR}/src/quantize.cpp
+    ${QZ_DIR}/src/quantize.h
+    ${QZ_DIR}/src/gguf_io.cpp
+    ${QZ_DIR}/src/gguf_io.h
+    ${QZ_DIR}/src/safetensors_io.cpp
+    ${QZ_DIR}/src/safetensors_io.h
+    ${QZ_DIR}/src/device.cpp
+    ${QZ_DIR}/src/device.h
+    ${QZ_DIR}/src/kernels/qz_pack.c
+    ${QZ_DIR}/src/kernels/qz_super.c
+    ${QZ_DIR}/src/kernels/qz_lattice.c
+    ${QZ_DIR}/src/kernels/qz_decode.c
+    ${QZ_DIR}/src/kernels/qz_codebook.c
+    ${QZ_DIR}/src/kernels/qz_traits.c
+    ${QZ_DIR}/src/kernels/qz_init.cpp
 )
 
 if(QUANTIZER_CUDA)
     enable_language(CUDA)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        # cover common consumer GPUs from Maxwell (52) through Hopper/Ada (90)
         set(CMAKE_CUDA_ARCHITECTURES "75;80;86;87;89;90;100;120")
     endif()
-    list(APPEND QUANTIZER_SOURCES src/device_gpu.cu src/device_gpu.h)
+    list(APPEND QUANTIZER_SOURCES ${QZ_DIR}/src/device_gpu.cu ${QZ_DIR}/src/device_gpu.h)
 endif()
 
 if(QUANTIZER_HIP)
     enable_language(HIP)
-    list(APPEND QUANTIZER_SOURCES src/device_gpu.cu src/device_gpu.h)
-    set_source_files_properties(src/device_gpu.cu PROPERTIES LANGUAGE HIP)
+    list(APPEND QUANTIZER_SOURCES ${QZ_DIR}/src/device_gpu.cu ${QZ_DIR}/src/device_gpu.h)
+    set_source_files_properties(${QZ_DIR}/src/device_gpu.cu PROPERTIES LANGUAGE HIP)
 endif()
 
 if(QUANTIZER_METAL)
@@ -112,12 +62,12 @@ if(QUANTIZER_METAL)
         message(FATAL_ERROR "QUANTIZER_METAL requires macOS")
     endif()
     enable_language(OBJCXX)
-    list(APPEND QUANTIZER_SOURCES src/device_metal.mm src/device_metal.h)
-    set_source_files_properties(src/device_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    list(APPEND QUANTIZER_SOURCES ${QZ_DIR}/src/device_metal.mm ${QZ_DIR}/src/device_metal.h)
+    set_source_files_properties(${QZ_DIR}/src/device_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 endif()
 
 add_library(gguf_quantizer SHARED ${QUANTIZER_SOURCES})
-target_include_directories(gguf_quantizer PUBLIC src)
+target_include_directories(gguf_quantizer PUBLIC ${QZ_DIR}/src)
 target_compile_definitions(gguf_quantizer PRIVATE GGUF_QUANTIZER_BUILD PUBLIC GGUF_QUANTIZER_SHARED)
 
 if(QUANTIZER_CUDA)
@@ -148,8 +98,6 @@ set_target_properties(gguf_quantizer PROPERTIES
     VISIBILITY_INLINES_HIDDEN ON
 )
 
-# portable optimization baseline for the scalar kernels; the hot loops
-# vectorize well under -O3 without requiring -march=native
 if(NOT MSVC)
     target_compile_options(gguf_quantizer PRIVATE
         $<$<COMPILE_LANGUAGE:C>:-O3>
@@ -157,47 +105,24 @@ if(NOT MSVC)
     )
 endif()
 
-# --------------------------------------------------------------------------
-# quantizer: CLI front-end
-# --------------------------------------------------------------------------
-add_executable(quantizer src/main.cpp)
-target_link_libraries(quantizer PRIVATE gguf_quantizer)
-
-if(WIN32)
-    set_target_properties(quantizer PROPERTIES OUTPUT_NAME "quantizer")
-endif()
-
-# --------------------------------------------------------------------------
-# Avoid depending on a system-installed C/C++ runtime beyond what ships with
-# the OS by default. (MSVC's static CRT is handled globally above via
-# CMAKE_MSVC_RUNTIME_LIBRARY.)
-# --------------------------------------------------------------------------
-if(MINGW OR (UNIX AND NOT APPLE))
-    # GCC-compatible runtime-linking options. Apple Clang uses the system
-    # libc++/compiler runtime and rejects -static-libgcc.
+if(MINGW)
+    # -static-libgcc/-static-libstdc++ alone still leave a dynamic dependency
+    # on libwinpthread-1.dll, which is not shipped in the wheel; -static folds
+    # it (and any other MinGW runtime) into the DLL.
+    target_link_options(gguf_quantizer PRIVATE -static -static-libgcc -static-libstdc++)
+elseif(UNIX AND NOT APPLE)
     target_link_options(gguf_quantizer PRIVATE -static-libgcc -static-libstdc++)
-    target_link_options(quantizer      PRIVATE -static-libgcc -static-libstdc++)
 endif()
 
-# --------------------------------------------------------------------------
-# tools: kernel self-test and round-trip benchmark (see tools/)
-# --------------------------------------------------------------------------
-if(QUANTIZER_TOOLS)
-    add_executable(qz_selftest tools/qz_selftest.cpp ${QUANTIZER_KERNEL_SOURCES})
-    target_include_directories(qz_selftest PRIVATE src)
-
-    add_executable(qz_bench tools/qz_bench.cpp ${QUANTIZER_KERNEL_SOURCES})
-    target_include_directories(qz_bench PRIVATE src)
-
-    find_package(Threads REQUIRED)
-    target_link_libraries(qz_selftest PRIVATE Threads::Threads)
-    target_link_libraries(qz_bench    PRIVATE Threads::Threads)
-
-    enable_testing()
-    add_test(NAME kernels COMMAND qz_selftest)
+if(WIN32 AND TARGET gguf_quantizer)
+    set_target_properties(gguf_quantizer PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 endif()
 
-install(TARGETS quantizer gguf_quantizer
-    RUNTIME DESTINATION bin
-    LIBRARY DESTINATION bin
-)
+# Keep any shipped runtime deps resolvable next to the library.
+if(APPLE)
+    set_target_properties(gguf_quantizer PROPERTIES
+        INSTALL_RPATH "@loader_path" BUILD_WITH_INSTALL_RPATH TRUE)
+elseif(UNIX)
+    set_target_properties(gguf_quantizer PROPERTIES
+        INSTALL_RPATH "$ORIGIN" BUILD_WITH_INSTALL_RPATH TRUE)
+endif()
