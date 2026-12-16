@@ -155,7 +155,7 @@ Set a global type of `q8_0`, but specifically use `q4_0` for all attention weigh
 * **K-Quants**: `q2_k`, `q3_k`, `q4_k`, `q5_k`, `q6_k`
 * **I-Quants**: `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `iq4_nl`, `iq4_xs`
 * **T-Quants**: `tq1_0`, `tq2_0`
-* **Experimental**: `mxfp4`, `nvfp4`
+* **Experimental**: `mxfp4`, `nvfp4`, `f8_e4m3`
 
 Notes:
 * With a bare `--type`, 1D tensors (norms/biases) are kept at full precision, following llama.cpp convention; an explicit `--tensor-type-rules` match converts them anyway.
